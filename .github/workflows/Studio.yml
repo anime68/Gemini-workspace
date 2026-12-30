@@ -1,0 +1,53 @@
+name: Build Donghua Studio APKs
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build Available Studio APKs
+        run: |
+          mkdir -p out_apks
+          for z in *.zip; do
+            [ -f "$z" ] || continue
+            echo "=== Building $z ==="
+            rm -rf /tmp/android_build
+            mkdir -p /tmp/android_build
+            unzip -q "$z" -d /tmp/android_build
+            PROJ_DIR=$(find /tmp/android_build -name "settings.gradle.kts" -exec dirname {} \; | head -n 1)
+            if [ -z "$PROJ_DIR" ]; then
+              echo "No Gradle project found in $z"
+              continue
+            fi
+            (cd "$PROJ_DIR" && gradle assembleDebug --no-daemon --stacktrace)
+            APK=$(find "$PROJ_DIR" -path "*/build/outputs/apk/debug/*.apk" | head -n 1)
+            BASE=$(basename "$z" .zip)
+            if [ -n "$APK" ]; then
+              cp "$APK" "out_apks/${BASE}.apk"
+            fi
+          done
+          ls -lh out_apks
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Donghua-Studio-APKs
+          path: out_apks/*.apk
