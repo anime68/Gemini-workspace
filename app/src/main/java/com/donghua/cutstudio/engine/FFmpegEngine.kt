@@ -6,7 +6,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.PowerManager
+import android.os.StatFs
 import android.provider.MediaStore
+import android.util.Log
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.FFprobeKit
@@ -18,35 +20,47 @@ import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 /**
- * v6.0.0 Full-Parity FFmpegKit 8.1.9 Full GPL Rendering Engine.
- * Supports:
- * - Hardware MediaCodec H.264, Fast/HQ libx264, Compact libx265, & Palette GIF export
- * - Custom Bitrate (Mbps), 480p/720p/1080p/2K/4K, 24/25/30/50/60 fps
- * - All 16 Color Adjust params (brightness, contrast, saturation, exposure, brilliance,
- *   highlights, shadows, whites, blacks, temp, tint, hue, sharpen, clarity, vignette, grain, fade)
- * - Video Quality (Enhance, hqdn3d denoise), Reverse, Mask (Linear/Circle/Rect/Cinema Bar)
- * - Smooth Keyframe / Ken Burns motion on STILL shots
- * - Unicode / Bangla .ass Subtitle burn-in via libass
- * - Multi-lane Audio DSP (afftdn denoise, Enhance Voice EQ, Deep, Bright, Echo, Radio, atempo, fade)
- *   plus real sidechaincompress auto-ducking of BGM under VO
- * - Pre-export Preflight Checker & 1-tap PNG Thumbnail Frame Capture
+ * v10.0.0 Production FFmpegKit 8.1.9 Full GPL Rendering Engine.
+ * Fixes & Upgrades:
+ * - AtomicLong session tracking & thread-safe cancelActiveRender()
+ * - Restored when(clip.rotation) header & 16-aligned MediaCodec dimensions
+ * - Proper ASS subtitle escaping (backslashes, braces, commas, colons, quotes)
+ * - Guarded dynamic volume interpolation denominator + stereo pan + pitch-lock
+ * - Safe sidechaincompress auto-ducking with apad + amix=duration=first + loudnorm=-14 LUFS
+ * - Atomic segment cache (.tmp -> rename) with SHA-256 keys & disk-space preflight
+ * - PiP video compositing, chroma key, .cube 3D LUT, adjustment layer, custom Bézier easing
+ * - Guaranteed temp cleanup in finally{}
  */
 object FFmpegEngine {
+    private const val TAG = "FFmpegEngine"
+    private const val SEG_CACHE_DIR = "seg_cache_v10"
 
-    private var activeSessionId: Long? = null
+    private val activeSessionId = AtomicLong(-1L)
+    private val cancelRequested = AtomicBoolean(false)
 
     fun cancelActiveRender() {
-        activeSessionId?.let { FFmpegKit.cancel(it) } ?: FFmpegKit.cancel()
-        activeSessionId = null
+        cancelRequested.set(true)
+        val sid = activeSessionId.getAndSet(-1L)
+        if (sid > 0L) {
+            FFmpegKit.cancel(sid)
+        } else {
+            FFmpegKit.cancel()
+        }
     }
 
     fun probeDurationMs(context: Context, safUriString: String): Triple<Long, Int, Int> {
         return runCatching {
             val uri = Uri.parse(safUriString)
-            val param = FFmpegKitConfig.getSafParameterForRead(context, uri) ?: return Triple(0L, 0, 0)
+            val param = if (safUriString.startsWith("file://")) {
+                uri.path ?: Uri.decode(safUriString.removePrefix("file://"))
+            } else {
+                FFmpegKitConfig.getSafParameterForRead(context, uri)
+            } ?: return Triple(0L, 0, 0)
             val info = FFprobeKit.getMediaInformation(param)?.mediaInformation ?: return Triple(0L, 0, 0)
             val durMs = ((info.duration?.toDoubleOrNull() ?: 0.0) * 1000.0).toLong()
             val vStream = info.streams?.firstOrNull { it.type == "video" }
@@ -54,10 +68,48 @@ object FFmpegEngine {
         }.getOrDefault(Triple(0L, 0, 0))
     }
 
-    private fun clipCacheKey(clip: VideoClip, asset: MediaAsset, outW: Int, outH: Int, fps: Int, codec: ExportCodec, bitrate: Int, fitMode: CanvasFitMode): String {
-        val raw = "v91|${fitMode}|${clip.muteOriginalAudio}|${clip.id}|${clip.shotType}|${clip.sourceInMs}|${clip.sourceOutMs}|${clip.durationMs}|${clip.speed}|${clip.mirror}|${clip.isReversed}|${clip.crop}|${clip.rotation}|${clip.filter}|${clip.brightness}|${clip.contrast}|${clip.saturation}|${clip.temperature}|${clip.tint}|${clip.sharpen}|${clip.vignette}|${clip.grain}|${clip.hue}|${clip.effect}|${clip.mask}|${clip.animation}|${clip.easing}|${clip.keyframes}|${asset.rawExportUri}|$outW|$outH|$fps|$codec|$bitrate"
+    private fun align16(v: Int): Int = ((v.coerceAtLeast(16) + 8) / 16) * 16
+
+    private fun clipCacheKey(
+        clip: VideoClip,
+        asset: MediaAsset,
+        outW: Int,
+        outH: Int,
+        fps: Int,
+        codec: ExportCodec,
+        bitrate: Int,
+        fitMode: CanvasFitMode,
+        lutHash: String
+    ): String {
+        val raw = buildString {
+            append("v10|").append(fitMode).append('|').append(clip.muteOriginalAudio)
+            append('|').append(clip.id).append('|').append(clip.shotType)
+            append('|').append(clip.sourceInMs).append('|').append(clip.sourceOutMs)
+            append('|').append(clip.durationMs).append('|').append(clip.speed)
+            append('|').append(clip.speedCurve).append('|').append(clip.mirror)
+            append('|').append(clip.isReversed).append('|').append(clip.crop)
+            append('|').append(clip.rotation).append('|').append(clip.filter)
+            append('|').append(clip.brightness).append('|').append(clip.contrast)
+            append('|').append(clip.saturation).append('|').append(clip.exposure)
+            append('|').append(clip.highlights).append('|').append(clip.shadows)
+            append('|').append(clip.temperature).append('|').append(clip.tint)
+            append('|').append(clip.brilliance).append('|').append(clip.sharpen)
+            append('|').append(clip.clarity).append('|').append(clip.whites)
+            append('|').append(clip.blacks).append('|').append(clip.hue)
+            append('|').append(clip.fade).append('|').append(clip.vignette)
+            append('|').append(clip.grain).append('|').append(clip.hslHue)
+            append('|').append(clip.hslSat).append('|').append(clip.hslLum)
+            append('|').append(clip.effect).append('|').append(clip.mask)
+            append('|').append(clip.maskInvert).append('|').append(clip.maskFeather)
+            append('|').append(clip.chromaKeyEnabled).append('|').append(clip.chromaKeyColorHex)
+            append('|').append(clip.animation).append('|').append(clip.animationOut)
+            append('|').append(clip.easing).append('|').append(clip.customBezier)
+            append('|').append(clip.keyframes).append('|').append(asset.rawExportUri)
+            append('|').append(lutHash).append('|').append(outW).append('x').append(outH)
+            append('|').append(fps).append('|').append(codec).append('|').append(bitrate)
+        }
         val md = MessageDigest.getInstance("SHA-256")
-        return md.digest(raw.toByteArray()).joinToString("") { "%02x".format(it) }.take(20)
+        return md.digest(raw.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }.take(24)
     }
 
     private fun hasAudioStream(inputPath: String): Boolean {
@@ -67,25 +119,45 @@ object FFmpegEngine {
         }.getOrDefault(false)
     }
 
+    fun freeDiskMb(context: Context): Long {
+        return runCatching {
+            val stat = StatFs(context.cacheDir.absolutePath)
+            stat.availableBytes / (1024L * 1024L)
+        }.getOrDefault(0L)
+    }
+
     fun clearSegmentCache(context: Context): Long {
-        val dir = File(context.cacheDir, "seg_cache_v91")
+        val dir = File(context.cacheDir, SEG_CACHE_DIR)
         if (!dir.exists()) return 0L
         val sz = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
         runCatching { dir.deleteRecursively() }
         return sz
     }
 
-    fun runPreflight(project: ProjectDocument, context: Context? = null): PreflightReport {
+    fun runPreflight(
+        project: ProjectDocument,
+        context: Context? = null,
+        bitrateMbps: Int = 10
+    ): PreflightReport {
+        val mainClips = project.mainVideoClips
         val unlinkedVideos = project.videoClips.count { c -> project.assetById(c.assetId)?.isLinked != true }
         val unlinkedOverlays = project.overlayClips.count { o -> o.assetId != null && project.assetById(o.assetId)?.isLinked != true }
         val unlinkedAudios = project.audioClips.count { a -> !a.muted && project.assetById(a.assetId)?.isLinked != true }
+        val durSec = (project.totalDurationMs / 1000.0).coerceAtLeast(1.0)
+        // Rough estimate: final output + working concat copy (~2.2x bitrate)
+        val estimatedMb = (((bitrateMbps.coerceIn(2, 60) * 1024.0 * 1024.0 / 8.0) * durSec * 2.2) / (1024.0 * 1024.0)).toLong().coerceAtLeast(50L)
+        val freeMb = context?.let { freeDiskMb(it) } ?: 0L
         val warnings = mutableListOf<String>()
-        if (project.videoClips.isEmpty()) warnings += "Timeline has no video clips."
+
+        if (mainClips.isEmpty()) warnings += "Main video timeline has no clips."
         if (unlinkedVideos > 0) warnings += "$unlinkedVideos video clip(s) are unlinked — open Relink first."
         if (unlinkedOverlays > 0) warnings += "$unlinkedOverlays overlay card PNG(s) are unlinked (will be skipped)."
         if (unlinkedAudios > 0) warnings += "$unlinkedAudios audio clip(s) are unlinked (will be skipped)."
-        val longClips = project.videoClips.count { it.isReversed }
-        if (longClips > 0) warnings += "$longClips reversed clip(s) use extra RAM during export."
+        if (freeMb in 1 until (estimatedMb + 250L)) {
+            warnings += "Low storage: ${freeMb} MB free, ~${estimatedMb + 250L} MB recommended."
+        }
+        val revCount = project.videoClips.count { it.isReversed }
+        if (revCount > 0) warnings += "$revCount reversed clip(s) use chunked processing."
         val missingFonts = context?.let { FontManager.missingFonts(it) } ?: emptyList()
         if (missingFonts.isNotEmpty() && project.textClips.isNotEmpty()) {
             warnings += "Missing bundled Bengali font(s): ${missingFonts.joinToString(", ")}"
@@ -96,6 +168,8 @@ object FFmpegEngine {
             unlinkedAudioCount = unlinkedAudios,
             totalDurationMs = project.totalDurationMs,
             fontsReady = missingFonts.isEmpty(),
+            freeDiskMb = freeMb,
+            estimatedExportMb = estimatedMb,
             warnings = warnings
         )
     }
@@ -104,26 +178,29 @@ object FFmpegEngine {
         asset.cachedPath?.let { p -> if (File(p).exists()) return p }
         val uriStr = asset.safUri ?: return null
         if (uriStr.startsWith("file://")) {
-            val p = uriStr.removePrefix("file://")
-            if (File(p).exists()) return p
+            val decoded = Uri.parse(uriStr).path ?: Uri.decode(uriStr.removePrefix("file://"))
+            if (File(decoded).exists()) return decoded
         }
         return runCatching { FFmpegKitConfig.getSafParameterForRead(context, Uri.parse(uriStr)) }.getOrNull()
     }
 
     private fun copyUriToCacheIfNeeded(context: Context, asset: MediaAsset, workDir: File, ext: String): File? {
-        asset.cachedPath?.let { p -> File(p).takeIf { it.exists() }?.let { return it } }
+        asset.cachedPath?.let { p -> File(p).takeIf { it.exists() && it.length() > 0L }?.let { return it } }
         val uriStr = asset.safUri ?: return null
-        val target = File(workDir, "asset_${asset.id.take(8)}.$ext")
+        val target = File(workDir, "asset_${asset.id.take(12)}.$ext")
         if (target.exists() && target.length() > 0L) return target
         return runCatching {
             if (uriStr.startsWith("file://")) {
-                File(uriStr.removePrefix("file://")).copyTo(target, overwrite = true)
+                val decoded = Uri.parse(uriStr).path ?: Uri.decode(uriStr.removePrefix("file://"))
+                File(decoded).copyTo(target, overwrite = true)
             } else {
                 context.contentResolver.openInputStream(Uri.parse(uriStr))?.use { input ->
                     target.outputStream().use { out -> input.copyTo(out) }
                 }
             }
             target.takeIf { it.exists() && it.length() > 0L }
+        }.onFailure { err ->
+            Log.w(TAG, "copyUriToCacheIfNeeded failed for ${asset.expectedName}: ${err.message}")
         }.getOrNull()
     }
 
@@ -131,10 +208,24 @@ object FFmpegEngine {
         val br = bitrateMbps.coerceIn(2, 60)
         val gop = (fps * 2).coerceIn(24, 120).toString()
         return when (codec) {
-            ExportCodec.HW_H264 -> listOf("-c:v", "h264_mediacodec", "-b:v", "${maxOf(br, 10)}M", "-g", gop, "-pix_fmt", "nv12")
-            ExportCodec.FAST_X264 -> listOf("-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-g", gop, "-maxrate", "${br}M", "-bufsize", "${br * 2}M", "-pix_fmt", "yuv420p")
-            ExportCodec.HQ_X264 -> listOf("-c:v", "libx264", "-preset", "fast", "-crf", "18", "-g", gop, "-maxrate", "${br}M", "-bufsize", "${br * 2}M", "-pix_fmt", "yuv420p")
-            ExportCodec.COMPACT_H265 -> listOf("-c:v", "libx265", "-preset", "veryfast", "-crf", "24", "-g", gop, "-maxrate", "${br}M", "-bufsize", "${br * 2}M", "-pix_fmt", "yuv420p")
+            ExportCodec.HW_H264 -> listOf(
+                "-c:v", "h264_mediacodec",
+                "-b:v", "${maxOf(br, 10)}M",
+                "-g", gop,
+                "-pix_fmt", "nv12"
+            )
+            ExportCodec.FAST_X264 -> listOf(
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+                "-g", gop, "-maxrate", "${br}M", "-bufsize", "${br * 2}M", "-pix_fmt", "yuv420p"
+            )
+            ExportCodec.HQ_X264 -> listOf(
+                "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                "-g", gop, "-maxrate", "${br}M", "-bufsize", "${br * 2}M", "-pix_fmt", "yuv420p"
+            )
+            ExportCodec.COMPACT_H265 -> listOf(
+                "-c:v", "libx265", "-preset", "veryfast", "-crf", "24",
+                "-g", gop, "-maxrate", "${br}M", "-bufsize", "${br * 2}M", "-pix_fmt", "yuv420p"
+            )
         }
     }
 
@@ -149,7 +240,59 @@ object FFmpegEngine {
         return String.format(Locale.US, "%d:%02d:%02d.%02d", h, m, s, cs)
     }
 
-    private fun buildAssFile(project: ProjectDocument, outW: Int, outH: Int, workDir: File): File? {
+    /**
+     * Converts #RRGGBB hex + alpha [0..1] to ASS &HAABBGGRR format (AA=00 opaque, FF transparent).
+     */
+    private fun hexToAssColor(hex: String, alpha01: Float = 1.0f): String {
+        val clean = hex.removePrefix("#").trim()
+        val rgb = if (clean.length == 6) clean else "FFFFFF"
+        val r = rgb.substring(0, 2)
+        val g = rgb.substring(2, 4)
+        val b = rgb.substring(4, 6)
+        val aa = ((1f - alpha01.coerceIn(0f, 1f)) * 255f).toInt().coerceIn(0, 255)
+        return String.format(Locale.US, "&H%02X%s%s%s", aa, b, g, r)
+    }
+
+    /**
+     * Escapes FFmpeg filter option path values safely (backslashes, colons, single quotes, commas).
+     */
+    private fun escapeFilterPath(path: String): String =
+        path.replace("\\", "/")
+            .replace(":", "\\:")
+            .replace("'", "'\\''")
+            .replace(",", "\\,")
+
+    /**
+     * Escapes ASS dialogue text safely so commas, backslashes, braces, and newlines never break libass.
+     */
+    private fun escapeAssText(text: String, safeZoneWrap: Boolean): String {
+        var cleaned = text
+            .replace("\\", "\\\\")
+            .replace("\r\n", "\n")
+            .replace("{", "&#123;")
+            .replace("}", "&#125;")
+            .replace(",", "\u201A") // visually identical safe comma inside ASS Dialogue line
+            .replace("&#123;", "(")
+            .replace("&#125;", ")")
+        if (safeZoneWrap && cleaned.length > 34 && !cleaned.contains("\n")) {
+            val words = cleaned.split(" ")
+            val lines = mutableListOf<String>()
+            val cur = StringBuilder()
+            for (w in words) {
+                if (cur.length + w.length + 1 > 34 && cur.isNotEmpty()) {
+                    lines += cur.toString()
+                    cur.clear()
+                }
+                if (cur.isNotEmpty()) cur.append(' ')
+                cur.append(w)
+            }
+            if (cur.isNotEmpty()) lines += cur.toString()
+            cleaned = lines.joinToString("\n")
+        }
+        return cleaned.replace("\n", "\\N")
+    }
+
+    fun buildAssFile(project: ProjectDocument, outW: Int, outH: Int, workDir: File): File? {
         if (project.textClips.isEmpty()) return null
         val assFile = File(workDir, "captions_utf8.ass")
         val sb = StringBuilder()
@@ -163,19 +306,33 @@ object FFmpegEngine {
         sb.appendLine("[V4+ Styles]")
         sb.appendLine("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding")
         val baseFontSize = (outH * 0.044f).toInt().coerceIn(22, 120)
-        sb.appendLine("Style: HindSiliguri,Hind Siliguri,$baseFontSize,&H00FFFFFF,&H000000FF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,3,2,1,2,40,40,${(outH * 0.06f).toInt()},1")
-        sb.appendLine("Style: NotoBengali,Noto Sans Bengali,$baseFontSize,&H00FFFFFF,&H000000FF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,3,2,1,2,40,40,${(outH * 0.06f).toInt()},1")
+        val marginH = (outW * 0.06f).toInt().coerceAtLeast(32)
+        val marginV = (outH * 0.06f).toInt().coerceAtLeast(32)
+        sb.appendLine("Style: HindSiliguri,Hind Siliguri,$baseFontSize,&H00FFFFFF,&H000000FF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,3,2,1,2,$marginH,$marginH,$marginV,1")
+        sb.appendLine("Style: NotoBengali,Noto Sans Bengali,$baseFontSize,&H00FFFFFF,&H000000FF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,3,2,1,2,$marginH,$marginH,$marginV,1")
         sb.appendLine()
         sb.appendLine("[Events]")
         sb.appendLine("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text")
         project.textClips.sortedBy { it.startMs }.forEach { tc ->
             val st = fmtAssTime(tc.startMs)
             val en = fmtAssTime(tc.startMs + tc.durationMs)
-            val safeText = tc.text.replace("\r\n", "\\N").replace("\n", "\\N").replace("{", "(").replace("}", ")")
-            val posX = ((0.5f + tc.posX).coerceIn(0.05f, 0.95f) * outW).toInt()
+            val safeText = escapeAssText(tc.text, tc.safeZoneWrap)
+            val posX = ((0.5f + tc.posX).coerceIn(0.06f, 0.94f) * outW).toInt()
             val posY = (tc.posY.coerceIn(0.08f, 0.94f) * outH).toInt()
             val styleName = if (tc.fontFamily.contains("Noto", ignoreCase = true)) "NotoBengali" else "HindSiliguri"
-            sb.appendLine("Dialogue: 0,$st,$en,$styleName,,0,0,0,,{\\pos($posX,$posY)}$safeText")
+            val priCol = hexToAssColor(tc.colorHex, 1f)
+            val outCol = hexToAssColor(tc.strokeColorHex, 1f)
+            val backCol = hexToAssColor(tc.boxColorHex, tc.bgAlpha)
+            val bord = tc.strokeWidth.coerceIn(0f, 8f)
+            val shad = tc.shadowRadius.coerceIn(0f, 8f)
+            val fs = (baseFontSize * (tc.fontSizeSp / 20f).coerceIn(0.6f, 2.5f) * tc.scale.coerceIn(0.5f, 3f)).toInt()
+            val boldTag = if (tc.bold) "\\b1" else "\\b0"
+            val override = String.format(
+                Locale.US,
+                "{\\pos(%d,%d)%s\\fs%d\\1c%s\\3c%s\\4c%s\\bord%.1f\\shad%.1f}",
+                posX, posY, boldTag, fs, priCol, outCol, backCol, bord, shad
+            )
+            sb.appendLine("Dialogue: 0,$st,$en,$styleName,,0,0,0,,$override$safeText")
         }
         assFile.writeText(sb.toString(), Charsets.UTF_8)
         return assFile
@@ -211,8 +368,19 @@ object FFmpegEngine {
             AudioEffectPreset.RADIO -> chain += "highpass=f=350,lowpass=f=3200"
             else -> Unit
         }
-        val tempo = buildAtempoChain(au.speed)
-        if (tempo.isNotBlank()) chain += tempo
+        if (au.pitchLock) {
+            val tempo = buildAtempoChain(au.speed)
+            if (tempo.isNotBlank()) chain += tempo
+        } else if (abs(au.speed - 1.0f) > 0.01f) {
+            val sp = au.speed.coerceIn(0.25f, 4.0f)
+            chain += String.format(Locale.US, "asetrate=%.0f,aresample=48000", 48000f * sp)
+        }
+        if (abs(au.pan) > 0.02f) {
+            val p = au.pan.coerceIn(-1f, 1f)
+            val lGain = (1f - p.coerceAtLeast(0f)).coerceIn(0f, 1f)
+            val rGain = (1f + p.coerceAtMost(0f)).coerceIn(0f, 1f)
+            chain += String.format(Locale.US, "pan=stereo|c0=%.3f*c0|c1=%.3f*c1", lGain, rGain)
+        }
         if (au.volumeKeyframes.size >= 2) {
             val sorted = au.volumeKeyframes.sortedBy { it.timeOffsetMs }
             val exprParts = mutableListOf<String>()
@@ -220,10 +388,16 @@ object FFmpegEngine {
                 val p0 = sorted[k]
                 val p1 = sorted[k + 1]
                 val t0 = p0.timeOffsetMs / 1000.0
-                val t1 = maxOf(t0 + 0.05, p1.timeOffsetMs / 1000.0)
+                val rawT1 = p1.timeOffsetMs / 1000.0
+                val dt = maxOf(0.05, rawT1 - t0) // Guard against zero/negative denominator
+                val t1 = t0 + dt
                 val v0 = p0.volume.coerceIn(0f, 2f)
                 val v1 = p1.volume.coerceIn(0f, 2f)
-                exprParts += String.format(Locale.US, "if(between(t,%.3f,%.3f),%.3f+(%.3f)*(t-%.3f)/%.3f,", t0, t1, v0, v1 - v0, t0, t1 - t0)
+                exprParts += String.format(
+                    Locale.US,
+                    "if(between(t,%.3f,%.3f),%.3f+(%.3f)*(t-%.3f)/%.3f,",
+                    t0, t1, v0, v1 - v0, t0, dt
+                )
             }
             val lastV = String.format(Locale.US, "%.3f", sorted.last().volume.coerceIn(0f, 2f))
             val expr = exprParts.joinToString("") + lastV + ")".repeat(exprParts.size)
@@ -240,7 +414,14 @@ object FFmpegEngine {
         return chain.joinToString(",")
     }
 
-    private fun buildVideoFilter(clip: VideoClip, outW: Int, outH: Int, fps: Int, fitMode: CanvasFitMode = CanvasFitMode.FILL_COVER): String {
+    private fun buildVideoFilter(
+        clip: VideoClip,
+        outW: Int,
+        outH: Int,
+        fps: Int,
+        fitMode: CanvasFitMode = CanvasFitMode.FILL_COVER,
+        lutFile: File? = null
+    ): String {
         val filters = mutableListOf<String>()
 
         // Crop %
@@ -262,7 +443,7 @@ object FFmpegEngine {
         if (clip.mirror) filters += "hflip"
         if (clip.isReversed && clip.shotType != "still") filters += "reverse"
 
-        // Rotation
+        // Rotation (restored explicit when header)
         when (clip.rotation.toInt() % 360) {
             90, -270 -> filters += "transpose=1"
             180, -180 -> filters += "hflip,vflip"
@@ -274,7 +455,7 @@ object FFmpegEngine {
             filters += String.format(Locale.US, "setpts=%.4f*PTS", 1.0f / clip.speed.coerceIn(0.25f, 4.0f))
         }
 
-        // Canvas fit mode (default FILL_COVER = ZERO black letterbox bars!)
+        // Canvas fit mode
         when (fitMode) {
             CanvasFitMode.FILL_COVER -> {
                 filters += "scale=$outW:$outH:force_original_aspect_ratio=increase"
@@ -285,17 +466,16 @@ object FFmpegEngine {
                 filters += "pad=$outW:$outH:(ow-iw)/2:(oh-ih)/2:color=black"
             }
             CanvasFitMode.BLUR_BG_FRAME -> {
-                // Full DANCA RITMO blurred-BG + square cyan-bordered foreground
                 val sq = (minOf(outW, outH) * 0.86f).toInt().let { if (it % 2 == 0) it else it - 1 }
                 val bd = sq + 8
                 filters += "split[v8bg][v8fg];[v8bg]scale=$outW:$outH:force_original_aspect_ratio=increase,crop=$outW:$outH,boxblur=18:3,eq=brightness=-0.10:saturation=1.15[v8bgs];[v8fg]crop=min(iw\\,ih):min(iw\\,ih):(iw-min(iw\\,ih))/2:(ih-min(iw\\,ih))/2,scale=$sq:$sq,pad=$bd:$bd:4:4:color=#22D3EE[v8fgs];[v8bgs][v8fgs]overlay=(W-w)/2:(H-h)/2"
             }
         }
 
-        // All 16 Color Adjust params + Filter preset
-        val br = (clip.brightness + clip.exposure * 0.6f + clip.whites * 0.15f - clip.blacks * 0.15f + clip.filter.brightness).coerceIn(-0.5f, 0.5f)
+        // All 16 Color Adjust params + HSL + Filter preset
+        val br = (clip.brightness + clip.exposure * 0.6f + clip.whites * 0.15f - clip.blacks * 0.15f + clip.hslLum * 0.25f + clip.filter.brightness).coerceIn(-0.5f, 0.5f)
         val ct = (clip.contrast * (1f + clip.brilliance * 0.2f - clip.fade * 0.25f) * clip.filter.contrast).coerceIn(0.4f, 2.2f)
-        val sat = (clip.saturation * clip.filter.saturation).coerceIn(0.0f, 2.5f)
+        val sat = (clip.saturation * (1f + clip.hslSat * 0.5f) * clip.filter.saturation).coerceIn(0.0f, 2.5f)
         val gam = (1.0f + clip.shadows * 0.25f - clip.highlights * 0.2f).coerceIn(0.6f, 1.6f)
         if (abs(br) > 0.01f || abs(ct - 1f) > 0.01f || abs(sat - 1f) > 0.01f || abs(gam - 1f) > 0.01f) {
             filters += String.format(Locale.US, "eq=brightness=%.3f:contrast=%.3f:saturation=%.3f:gamma=%.3f", br, ct, sat, gam)
@@ -306,16 +486,18 @@ object FFmpegEngine {
             val gs = (-clip.tint * 0.20f).coerceIn(-0.30f, 0.30f)
             filters += String.format(Locale.US, "colorbalance=rs=%.3f:gs=%.3f:bs=%.3f", rs, gs, bs)
         }
-        if (abs(clip.hue) > 1.0f) {
-            filters += String.format(Locale.US, "hue=h=%.1f", clip.hue.coerceIn(-180f, 180f))
+        val combinedHue = (clip.hue + clip.hslHue).coerceIn(-180f, 180f)
+        if (abs(combinedHue) > 1.0f) {
+            filters += String.format(Locale.US, "hue=h=%.1f", combinedHue)
+        }
+        if (lutFile != null && lutFile.exists()) {
+            filters += "lut3d=file='${escapeFilterPath(lutFile.absolutePath)}'"
         }
         if (clip.sharpen > 0.02f || clip.clarity > 0.02f || clip.enhanceQuality) {
             val amt = ((clip.sharpen * 1.4f) + (clip.clarity * 0.9f) + if (clip.enhanceQuality) 0.55f else 0f).coerceIn(0.1f, 2.2f)
             filters += String.format(Locale.US, "unsharp=5:5:%.2f:5:5:0.0", amt)
         }
-        if (clip.reduceVideoNoise) {
-            filters += "hqdn3d=1.5:1.5:6:6"
-        }
+        if (clip.reduceVideoNoise) filters += "hqdn3d=1.5:1.5:6:6"
         if (clip.vignette > 0.02f) {
             val ang = (Math.PI / 6.0) + (clip.vignette.coerceIn(0f, 1f) * Math.PI / 4.0)
             filters += String.format(Locale.US, "vignette=%.3f", ang)
@@ -325,21 +507,19 @@ object FFmpegEngine {
             filters += "noise=alls=$strength:allf=t+u"
         }
 
-        // Video Effects presets (including v8.0.0 DANCA RITMO AMV FX Pack!)
-        when (clip.effect) {
-            VideoEffectPreset.VIGNETTE -> filters += "vignette=PI/5"
-            VideoEffectPreset.SHARPEN -> filters += "unsharp=5:5:0.8:5:5:0.0"
-            VideoEffectPreset.SOFT_BLUR -> filters += "gblur=sigma=1.5"
-            VideoEffectPreset.CHROMATIC -> filters += "rgbashift=rh=5:bh=-5"
-            VideoEffectPreset.MICRO_SHAKE -> filters += "crop=iw-16:ih-16:8+6*sin(t*35):8+6*cos(t*40),scale=$outW:$outH"
-            VideoEffectPreset.GLOW_BLOOM -> filters += "split[gl0][gl1];[gl1]gblur=sigma=8,eq=brightness=0.05:saturation=1.25[gl2];[gl0][gl2]blend=all_mode=screen:all_opacity=0.35"
-            VideoEffectPreset.BEAT_FLASH -> filters += "eq=brightness='0.28*gt(mod(t,0.55),0.49)':eval=frame"
-            VideoEffectPreset.AMV_GLITCH -> filters += "rgbashift=rh=8:bh=-8,crop=iw-16:ih-16:8+6*sin(t*42):8+6*cos(t*38),scale=$outW:$outH,eq=brightness='0.14*gt(mod(t,0.9),0.82)':eval=frame"
-            VideoEffectPreset.NEON_BORDER -> filters += "drawbox=x=6:y=6:w=iw-12:h=ih-12:color=#22D3EE@0.92:t=6,drawbox=x=12:y=12:w=iw-24:h=ih-24:color=#EC4899@0.70:t=3"
-            else -> Unit
+        // Video Effect presets
+        appendEffectFilter(clip.effect, outW, outH, filters)
+
+        // Chroma key
+        if (clip.chromaKeyEnabled) {
+            val hex = clip.chromaKeyColorHex.removePrefix("#").ifBlank { "00FF00" }
+            val sim = clip.chromaKeySimilarity.coerceIn(0.01f, 1.0f)
+            val blend = clip.chromaKeySmoothness.coerceIn(0.0f, 1.0f)
+            filters += String.format(Locale.US, "chromakey=0x%s:%.2f:%.2f", hex, sim, blend)
         }
 
-        // Mask presets (export-safe geometry filters)
+        // Mask presets with feather support
+        val featherPx = (18f + clip.maskFeather.coerceIn(0f, 1f) * 60f).toInt()
         when (clip.mask) {
             MaskPreset.FILMSTRIP -> {
                 val bar = (outH * 0.12f).toInt()
@@ -355,8 +535,8 @@ object FFmpegEngine {
                 filters += "drawbox=x=0:y=0:w=iw:h=$padY:color=black:t=fill,drawbox=x=0:y=ih-$padY:w=iw:h=$padY:color=black:t=fill,drawbox=x=0:y=0:w=$padX:h=ih:color=black:t=fill,drawbox=x=iw-$padX:y=0:w=$padX:h=ih:color=black:t=fill"
             }
             MaskPreset.CIRCLE -> {
-                // v8.0.0 FIX: clean feathered circular alpha/black mask (NO vignette=mode=backward blowout!)
-                filters += "format=rgb24,geq=r='r(X,Y)*clip((min(W,H)*0.46-hypot(X-W/2,Y-H/2))/18,0,1)':g='g(X,Y)*clip((min(W,H)*0.46-hypot(X-W/2,Y-H/2))/18,0,1)':b='b(X,Y)*clip((min(W,H)*0.46-hypot(X-W/2,Y-H/2))/18,0,1)',format=yuv420p"
+                val invertExpr = if (clip.maskInvert) "1-" else ""
+                filters += "format=rgb24,geq=r='r(X,Y)*(${invertExpr}clip((min(W,H)*0.46-hypot(X-W/2,Y-H/2))/$featherPx,0,1))':g='g(X,Y)*(${invertExpr}clip((min(W,H)*0.46-hypot(X-W/2,Y-H/2))/$featherPx,0,1))':b='b(X,Y)*(${invertExpr}clip((min(W,H)*0.46-hypot(X-W/2,Y-H/2))/$featherPx,0,1))',format=yuv420p"
             }
             else -> Unit
         }
@@ -367,14 +547,14 @@ object FFmpegEngine {
         if (clip.transition == TransitionType.FADE || clip.transition == TransitionType.DIP_BLACK || clip.animation == AnimationPreset.FADE_IN) {
             filters += String.format(Locale.US, "fade=t=in:st=0:d=%.3f", td)
         }
-        if (clip.transition == TransitionType.FADE || clip.transition == TransitionType.DIP_BLACK || clip.animation == AnimationPreset.FADE_OUT) {
+        if (clip.transition == TransitionType.FADE || clip.transition == TransitionType.DIP_BLACK || clip.animation == AnimationPreset.FADE_OUT || clip.animationOut == AnimationPreset.FADE_OUT) {
             filters += String.format(Locale.US, "fade=t=out:st=%.3f:d=%.3f", (durSec - td).coerceAtLeast(0.0), td)
         }
         if (clip.transition == TransitionType.DIP_WHITE) {
             filters += String.format(Locale.US, "fade=t=in:st=0:d=%.3f:color=white", td)
         }
 
-        // v8.0.0 FIX: Universal animations for MOVING clips (still clips use zoompan pass)
+        // Universal animations for MOVING clips
         if (clip.shotType != "still") {
             val totalFr = maxOf(1, ((clip.durationMs / 1000.0) * fps).toInt())
             val upW = ((outW * 1.2f).toInt()).let { if (it % 2 == 0) it else it + 1 }
@@ -398,12 +578,27 @@ object FFmpegEngine {
         return filters.joinToString(",")
     }
 
+    private fun appendEffectFilter(effect: VideoEffectPreset, outW: Int, outH: Int, filters: MutableList<String>) {
+        when (effect) {
+            VideoEffectPreset.VIGNETTE -> filters += "vignette=PI/5"
+            VideoEffectPreset.SHARPEN -> filters += "unsharp=5:5:0.8:5:5:0.0"
+            VideoEffectPreset.SOFT_BLUR -> filters += "gblur=sigma=1.5"
+            VideoEffectPreset.CHROMATIC -> filters += "rgbashift=rh=5:bh=-5"
+            VideoEffectPreset.MICRO_SHAKE -> filters += "crop=iw-16:ih-16:8+6*sin(t*35):8+6*cos(t*40),scale=$outW:$outH"
+            VideoEffectPreset.GLOW_BLOOM -> filters += "split[gl0][gl1];[gl1]gblur=sigma=8,eq=brightness=0.05:saturation=1.25[gl2];[gl0][gl2]blend=all_mode=screen:all_opacity=0.35"
+            VideoEffectPreset.BEAT_FLASH -> filters += "eq=brightness='0.28*gt(mod(t,0.55),0.49)':eval=frame"
+            VideoEffectPreset.AMV_GLITCH -> filters += "rgbashift=rh=8:bh=-8,crop=iw-16:ih-16:8+6*sin(t*42):8+6*cos(t*38),scale=$outW:$outH,eq=brightness='0.14*gt(mod(t,0.9),0.82)':eval=frame"
+            VideoEffectPreset.NEON_BORDER -> filters += "drawbox=x=6:y=6:w=iw-12:h=ih-12:color=#22D3EE@0.92:t=6,drawbox=x=12:y=12:w=iw-24:h=ih-24:color=#EC4899@0.70:t=3"
+            VideoEffectPreset.NONE -> Unit
+        }
+    }
+
     suspend fun captureFrameToGallery(
         context: Context,
         project: ProjectDocument,
         playheadMs: Long
     ): String? = withContext(Dispatchers.IO) {
-        val clip = project.videoClips.firstOrNull { playheadMs in it.timelineStartMs until (it.timelineStartMs + it.durationMs) }
+        val clip = project.mainVideoClips.firstOrNull { playheadMs in it.timelineStartMs until (it.timelineStartMs + it.durationMs) }
             ?: project.videoClips.firstOrNull() ?: return@withContext null
         val asset = project.assetById(clip.assetId) ?: return@withContext null
         val input = resolveRawInput(context, asset) ?: return@withContext null
@@ -433,10 +628,34 @@ object FFmpegEngine {
                 resolver.update(uri, values, null, null)
             }
             "Pictures/DonghuaCut/$name"
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Frame capture failed: ${e.message}", e)
             null
         } finally {
             runCatching { tmp.delete() }
+        }
+    }
+
+    private fun runTracked(args: Array<String>): com.arthenica.ffmpegkit.FFmpegSession {
+        val session = FFmpegKit.executeWithArguments(args)
+        activeSessionId.set(session.sessionId)
+        return session
+    }
+
+    private fun commitSegment(tmpSeg: File, finalSeg: File): Boolean {
+        if (!tmpSeg.exists() || tmpSeg.length() < 1024L) {
+            runCatching { tmpSeg.delete() }
+            return false
+        }
+        if (finalSeg.exists()) finalSeg.delete()
+        return if (tmpSeg.renameTo(finalSeg)) {
+            true
+        } else {
+            runCatching {
+                tmpSeg.copyTo(finalSeg, overwrite = true)
+                tmpSeg.delete()
+                true
+            }.getOrDefault(false)
         }
     }
 
@@ -446,6 +665,7 @@ object FFmpegEngine {
         settings: ExportSettings,
         onProgress: (phase: String, progress: Float, detail: String) -> Unit
     ): ExportState = withContext(Dispatchers.IO) {
+        cancelRequested.set(false)
         val startTime = System.currentTimeMillis()
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         val wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DonghuaCutStudio:RenderLock")
@@ -453,56 +673,62 @@ object FFmpegEngine {
 
         val workDir = File(context.cacheDir, "render_${System.currentTimeMillis()}").apply { mkdirs() }
         try {
-            val clips = project.videoClips.sortedBy { it.timelineStartMs }
-            if (clips.isEmpty()) return@withContext ExportState.Error("Timeline has no video clips to export.")
+            val preflight = runPreflight(project, context, settings.bitrateMbps)
+            if (!preflight.hasEnoughDisk) {
+                return@withContext ExportState.Error(
+                    "Insufficient storage (${preflight.freeDiskMb} MB free, ~${preflight.estimatedExportMb + 250L} MB needed)."
+                )
+            }
 
-            val outW = if (settings.resolution == ExportResolution.SOURCE) project.config.width else settings.resolution.width
-            val outH = if (settings.resolution == ExportResolution.SOURCE) project.config.height else settings.resolution.height
+            val mainClips = project.mainVideoClips.sortedBy { it.timelineStartMs }
+            if (mainClips.isEmpty()) return@withContext ExportState.Error("Main video track has no clips to export.")
+
+            val rawW = if (settings.resolution == ExportResolution.SOURCE) project.config.width else settings.resolution.width
+            val rawH = if (settings.resolution == ExportResolution.SOURCE) project.config.height else settings.resolution.height
+            val outW = align16(rawW)
+            val outH = align16(rawH)
             val fps = settings.fps.coerceIn(15, 60)
             val enc = encoderArgs(settings.codec, settings.bitrateMbps, fps)
 
-            val segCacheDir = File(context.cacheDir, "seg_cache_v91").apply { mkdirs() }
+            val segCacheDir = File(context.cacheDir, SEG_CACHE_DIR).apply { mkdirs() }
             val segFiles = mutableListOf<File>()
-            var cacheHits = 0
-            for ((idx, clip) in clips.withIndex()) {
+            val tier = DevicePerf.detectTier(context)
+
+            for ((idx, clip) in mainClips.withIndex()) {
+                if (cancelRequested.get()) return@withContext ExportState.Cancelled
                 val asset = project.assetById(clip.assetId)
                     ?: return@withContext ExportState.Error("Missing asset for ${clip.shotId}.")
                 val fitMode = project.config.fitMode
-                val cacheKey = clipCacheKey(clip, asset, outW, outH, fps, settings.codec, settings.bitrateMbps, fitMode)
-                val cachedSeg = File(segCacheDir, "seg_${cacheKey}.mp4")
+                val lutAssetId = clip.lutAssetId ?: project.config.lutAssetId
+                val lutFile = lutAssetId?.let { project.assetById(it) }?.let { copyUriToCacheIfNeeded(context, it, workDir, "cube") }
+                val lutHash = lutFile?.absolutePath ?: "none"
+
+                val cacheKey = clipCacheKey(clip, asset, outW, outH, fps, settings.codec, settings.bitrateMbps, fitMode, lutHash)
+                val cachedSeg = File(segCacheDir, "seg_$cacheKey.mp4")
                 if (cachedSeg.exists() && cachedSeg.length() > 1024L) {
                     segFiles += cachedSeg
-                    cacheHits++
-                    onProgress("Phase 1/4: Building shots", ((idx + 1f) / clips.size) * 0.58f, "Cached ${idx + 1}/${clips.size} (${clip.shotId})")
+                    onProgress("Phase 1/4: Building shots", ((idx + 1f) / mainClips.size) * 0.55f, "Cached ${idx + 1}/${mainClips.size} (${clip.shotId})")
                     continue
                 }
+
                 val input = resolveRawInput(context, asset)
                     ?: return@withContext ExportState.Error("Unlinked video for ${clip.shotId}. Open Relink first.")
 
-                val segFile = cachedSeg
-                val vf = buildVideoFilter(clip, outW, outH, fps, fitMode)
+                val tmpSeg = File(segCacheDir, "seg_${cacheKey}.tmp.mp4")
+                val vf = buildVideoFilter(clip, outW, outH, fps, fitMode, lutFile)
 
                 if (clip.shotType == "still") {
                     val stillPng = File(workDir, String.format(Locale.US, "still_%04d.png", idx))
-                    val s1 = FFmpegKit.executeWithArguments(
-                        arrayOf("-y", "-ss", fmtSec(clip.sourceInMs), "-i", input, "-frames:v", "1", "-vf", vf, stillPng.absolutePath)
-                    )
+                    val s1 = runTracked(arrayOf("-y", "-ss", fmtSec(clip.sourceInMs), "-i", input, "-frames:v", "1", "-vf", vf, stillPng.absolutePath))
+                    if (ReturnCode.isCancel(s1.returnCode) || cancelRequested.get()) return@withContext ExportState.Cancelled
                     if (!ReturnCode.isSuccess(s1.returnCode) || !stillPng.exists()) {
                         return@withContext ExportState.Error("Failed extracting still frame ${clip.shotId}")
                     }
                     val totalFrames = ((clip.durationMs / 1000.0) * fps).toInt().coerceAtLeast(1)
-                    val tier = DevicePerf.detectTier(context)
                     val isPortrait = outH > outW
-                    val upscaleW = if (isPortrait) -2 else when (tier) {
-                        DeviceTier.LOW -> minOf(outW * 2, 2560)
-                        DeviceTier.MID -> minOf(outW * 3, 3840)
-                        DeviceTier.HIGH -> minOf(outW * 4, 5120)
-                    }
-                    val upscaleH = if (isPortrait) when (tier) {
-                        DeviceTier.LOW -> minOf(outH * 2, 2560)
-                        DeviceTier.MID -> minOf(outH * 3, 3840)
-                        DeviceTier.HIGH -> minOf(outH * 4, 5120)
-                    } else -2
+                    val upscale = tier.zoompanUpscale
+                    val upscaleW = if (isPortrait) -2 else minOf(outW * upscale, 5120)
+                    val upscaleH = if (isPortrait) minOf(outH * upscale, 5120) else -2
                     val nMinus1 = maxOf(1, totalFrames - 1)
                     fun easeExpr(preset: EasingPreset): String = when (preset) {
                         EasingPreset.LINEAR -> "(on/$nMinus1)"
@@ -510,7 +736,7 @@ object FFmpegEngine {
                         EasingPreset.EASE_OUT -> "(1-pow(1-on/$nMinus1,2))"
                         EasingPreset.CUBIC_OUT -> "(1-pow(1-on/$nMinus1,3))"
                         EasingPreset.BACK_OUT -> "(1+2.70158*pow(on/$nMinus1-1,3)+1.70158*pow(on/$nMinus1-1,2))"
-                        EasingPreset.EASE_IN_OUT -> "(0.5*(1-cos(PI*on/$nMinus1)))"
+                        EasingPreset.EASE_IN_OUT, EasingPreset.CUSTOM -> "(0.5*(1-cos(PI*on/$nMinus1)))"
                     }
                     val useZoom = clip.keyframes.size >= 2 || clip.animation == AnimationPreset.ZOOM_IN || clip.animation == AnimationPreset.ZOOM_OUT
                     val zoomExpr = when {
@@ -531,22 +757,20 @@ object FFmpegEngine {
                         p2 += listOf("-loop", "1", "-framerate", "$fps", "-i", stillPng.absolutePath, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", fmtSec(clip.durationMs))
                     }
                     p2 += enc
-                    p2 += listOf("-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest", "-movflags", "+faststart", segFile.absolutePath)
-                    var s2 = FFmpegKit.executeWithArguments(p2.toTypedArray())
-                    activeSessionId = s2.sessionId
-                    if (ReturnCode.isCancel(s2.returnCode)) return@withContext ExportState.Cancelled
+                    p2 += listOf("-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest", "-movflags", "+faststart", tmpSeg.absolutePath)
+                    var s2 = runTracked(p2.toTypedArray())
+                    if (ReturnCode.isCancel(s2.returnCode) || cancelRequested.get()) return@withContext ExportState.Cancelled
                     if (!ReturnCode.isSuccess(s2.returnCode)) {
                         val fb = mutableListOf("-y", "-loop", "1", "-framerate", "$fps", "-i", stillPng.absolutePath, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", fmtSec(clip.durationMs))
                         fb += encoderArgs(ExportCodec.FAST_X264, settings.bitrateMbps, fps)
-                        fb += listOf("-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest", segFile.absolutePath)
-                        s2 = FFmpegKit.executeWithArguments(fb.toTypedArray())
+                        fb += listOf("-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest", tmpSeg.absolutePath)
+                        s2 = runTracked(fb.toTypedArray())
                         if (!ReturnCode.isSuccess(s2.returnCode)) return@withContext ExportState.Error("Still encode failed: ${clip.shotId}")
                     }
-                    stillPng.delete()
+                    runCatching { stillPng.delete() }
                 } else {
                     val srcDurMs = (clip.sourceOutMs - clip.sourceInMs).coerceAtLeast(100L)
                     if (clip.isReversed && srcDurMs > 10_000L) {
-                        // v9.2.0 FIX: Safe chunked reverse (fresh SAF FD per chunk, all -i inputs before options, explicit -map, safe comma handling!)
                         val chunkMs = 8_000L
                         val revChunks = mutableListOf<File>()
                         var cursor = clip.sourceInMs
@@ -554,6 +778,7 @@ object FFmpegEngine {
                         val chunkVf = vf.split(",").filter { it.isNotBlank() && it != "reverse" }.joinToString(",")
                         val revVf = if (chunkVf.isBlank()) "reverse" else "$chunkVf,reverse"
                         while (cursor < clip.sourceOutMs) {
+                            if (cancelRequested.get()) return@withContext ExportState.Cancelled
                             val len = minOf(chunkMs, clip.sourceOutMs - cursor).coerceAtLeast(100L)
                             val chunkFile = File(workDir, "rev_${idx}_${cIdx}.mp4")
                             val chunkInput = resolveRawInput(context, asset) ?: input
@@ -566,11 +791,9 @@ object FFmpegEngine {
                             )
                             cArgs += encoderArgs(ExportCodec.FAST_X264, settings.bitrateMbps, fps)
                             cArgs += listOf("-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest", chunkFile.absolutePath)
-                            var cs = FFmpegKit.executeWithArguments(cArgs.toTypedArray())
-                            activeSessionId = cs.sessionId
-                            if (ReturnCode.isCancel(cs.returnCode)) return@withContext ExportState.Cancelled
+                            var cs = runTracked(cArgs.toTypedArray())
+                            if (ReturnCode.isCancel(cs.returnCode) || cancelRequested.get()) return@withContext ExportState.Cancelled
                             if (!ReturnCode.isSuccess(cs.returnCode) || !chunkFile.exists() || chunkFile.length() == 0L) {
-                                // Fallback: minimal scale+reverse with fresh FD
                                 val fbInput = resolveRawInput(context, asset) ?: input
                                 val fbArgs = mutableListOf(
                                     "-y", "-ss", fmtSec(cursor), "-t", fmtSec(len),
@@ -582,56 +805,37 @@ object FFmpegEngine {
                                 )
                                 fbArgs += encoderArgs(ExportCodec.FAST_X264, settings.bitrateMbps, fps)
                                 fbArgs += listOf("-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest", chunkFile.absolutePath)
-                                cs = FFmpegKit.executeWithArguments(fbArgs.toTypedArray())
-                                activeSessionId = cs.sessionId
-                                if (ReturnCode.isCancel(cs.returnCode)) return@withContext ExportState.Cancelled
+                                cs = runTracked(fbArgs.toTypedArray())
+                                if (ReturnCode.isCancel(cs.returnCode) || cancelRequested.get()) return@withContext ExportState.Cancelled
                             }
                             if (ReturnCode.isSuccess(cs.returnCode) && chunkFile.exists() && chunkFile.length() > 0L) {
                                 revChunks += chunkFile
                             } else {
-                                val errTail = cs.output?.takeLast(140)?.replace("\n", " ") ?: "unknown"
-                                return@withContext ExportState.Error("Reverse chunk failed (${clip.shotId} #$cIdx): $errTail")
+                                return@withContext ExportState.Error("Reverse chunk failed (${clip.shotId} #$cIdx)")
                             }
                             cursor += len
                             cIdx++
                         }
-                        if (revChunks.isEmpty()) {
-                            return@withContext ExportState.Error("Chunked reverse produced no chunks: ${clip.shotId}")
-                        }
                         val revList = File(workDir, "rev_list_${idx}.txt")
                         revList.writeText(revChunks.reversed().joinToString("\n") { "file '${it.absolutePath}'" })
-                        val rc = FFmpegKit.executeWithArguments(
-                            arrayOf("-y", "-f", "concat", "-safe", "0", "-i", revList.absolutePath, "-c", "copy", segFile.absolutePath)
-                        )
+                        val rc = runTracked(arrayOf("-y", "-f", "concat", "-safe", "0", "-i", revList.absolutePath, "-c", "copy", tmpSeg.absolutePath))
                         if (!ReturnCode.isSuccess(rc.returnCode)) {
-                            val errTail = rc.output?.takeLast(140)?.replace("\n", " ") ?: "unknown"
-                            return@withContext ExportState.Error("Chunked reverse concat failed (${clip.shotId}): $errTail")
+                            return@withContext ExportState.Error("Chunked reverse concat failed (${clip.shotId})")
                         }
                     } else {
-                        // v9.1.0 FIX: Never call FFprobeKit on the same Android SAF FD passed to FFmpegKit!
-                        // Attempt 1: encode video + embedded source audio directly with explicit -map.
                         val wantSrcAudio = settings.includeAudio && !clip.muteOriginalAudio
                         val atempo = buildAtempoChain(clip.speed)
-                        val args = mutableListOf(
-                            "-y", "-ss", fmtSec(clip.sourceInMs), "-t", fmtSec(srcDurMs),
-                            "-i", input
-                        )
-                        if (!wantSrcAudio) {
-                            args += listOf("-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo")
-                        }
+                        val args = mutableListOf("-y", "-ss", fmtSec(clip.sourceInMs), "-t", fmtSec(srcDurMs), "-i", input)
+                        if (!wantSrcAudio) args += listOf("-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo")
                         args += listOf("-vf", vf)
-                        if (wantSrcAudio && atempo.isNotBlank()) {
-                            args += listOf("-af", atempo)
-                        }
+                        if (wantSrcAudio && atempo.isNotBlank()) args += listOf("-af", atempo)
                         args += listOf("-t", fmtSec(clip.durationMs))
                         args += if (wantSrcAudio) listOf("-map", "0:v:0", "-map", "0:a:0") else listOf("-map", "0:v:0", "-map", "1:a:0")
                         args += enc
-                        args += listOf("-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest", segFile.absolutePath)
-                        var s = FFmpegKit.executeWithArguments(args.toTypedArray())
-                        activeSessionId = s.sessionId
-                        if (ReturnCode.isCancel(s.returnCode)) return@withContext ExportState.Cancelled
+                        args += listOf("-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest", tmpSeg.absolutePath)
+                        var s = runTracked(args.toTypedArray())
+                        if (ReturnCode.isCancel(s.returnCode) || cancelRequested.get()) return@withContext ExportState.Cancelled
                         if (!ReturnCode.isSuccess(s.returnCode)) {
-                            // Attempt 2: fresh SAF FD + safe FAST_X264 + silent stereo fallback (works even if source has no audio track!)
                             val freshInput = resolveRawInput(context, asset) ?: input
                             val fb = mutableListOf(
                                 "-y", "-ss", fmtSec(clip.sourceInMs), "-t", fmtSec(srcDurMs),
@@ -641,33 +845,110 @@ object FFmpegEngine {
                                 "-map", "0:v:0", "-map", "1:a:0"
                             )
                             fb += encoderArgs(ExportCodec.FAST_X264, settings.bitrateMbps, fps)
-                            fb += listOf("-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest", segFile.absolutePath)
-                            s = FFmpegKit.executeWithArguments(fb.toTypedArray())
+                            fb += listOf("-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest", tmpSeg.absolutePath)
+                            s = runTracked(fb.toTypedArray())
+                            if (ReturnCode.isCancel(s.returnCode) || cancelRequested.get()) return@withContext ExportState.Cancelled
                             if (!ReturnCode.isSuccess(s.returnCode)) {
-                                val errTail = s.output?.takeLast(140)?.replace("\n", " ") ?: "unknown"
+                                val errTail = s.output?.takeLast(160)?.replace("\n", " ") ?: "unknown"
                                 return@withContext ExportState.Error("Clip encode failed (${clip.shotId}): $errTail")
                             }
                         }
                     }
                 }
-                segFiles += segFile
-                onProgress("Phase 1/4: Building shots", ((idx + 1f) / clips.size) * 0.58f, "Shot ${idx + 1}/${clips.size} (${clip.shotId})")
+                if (!commitSegment(tmpSeg, cachedSeg)) {
+                    return@withContext ExportState.Error("Failed saving segment cache for ${clip.shotId}")
+                }
+                segFiles += cachedSeg
+                onProgress("Phase 1/4: Building shots", ((idx + 1f) / mainClips.size) * 0.55f, "Shot ${idx + 1}/${mainClips.size} (${clip.shotId})")
             }
 
-            // Concat
+            // Concat main video segments
             val concatList = File(workDir, "concat.txt")
             concatList.writeText(segFiles.joinToString("\n") { "file '${it.absolutePath}'" })
             val baseVideo = File(workDir, "base_video.mp4")
-            onProgress("Phase 2/4: Merging timeline", 0.62f, "Joining ${segFiles.size} clips...")
-            val concatRes = FFmpegKit.executeWithArguments(
-                arrayOf("-y", "-f", "concat", "-safe", "0", "-i", concatList.absolutePath, "-c", "copy", baseVideo.absolutePath)
-            )
+            onProgress("Phase 2/4: Merging timeline", 0.60f, "Joining ${segFiles.size} clips...")
+            val concatRes = runTracked(arrayOf("-y", "-f", "concat", "-safe", "0", "-i", concatList.absolutePath, "-c", "copy", baseVideo.absolutePath))
+            if (ReturnCode.isCancel(concatRes.returnCode) || cancelRequested.get()) return@withContext ExportState.Cancelled
             if (!ReturnCode.isSuccess(concatRes.returnCode)) {
-                return@withContext ExportState.Error("Concat failed: ${concatRes.output?.takeLast(260)}")
+                return@withContext ExportState.Error("Concat failed: ${concatRes.output?.takeLast(240)}")
             }
 
-            // Overlays
             var currentVideo = baseVideo
+
+            // Composite PiP video track clips if any
+            val pipClips = project.pipVideoClips.sortedWith(compareBy({ it.pipZOrder }, { it.timelineStartMs }))
+            if (pipClips.isNotEmpty()) {
+                val validPips = pipClips.mapNotNull { pip ->
+                    val asset = project.assetById(pip.assetId)
+                    val file = asset?.let { copyUriToCacheIfNeeded(context, it, workDir, "mp4") }
+                    if (file != null) pip to file else null
+                }
+                if (validPips.isNotEmpty()) {
+                    onProgress("Phase 2/4: Compositing PiP", 0.65f, "${validPips.size} PiP clip(s)...")
+                    val withPip = File(workDir, "with_pip.mp4")
+                    val args = mutableListOf("-y", "-i", currentVideo.absolutePath)
+                    validPips.forEach { (_, f) -> args += listOf("-i", f.absolutePath) }
+                    val fc = StringBuilder()
+                    var last = "[0:v]"
+                    validPips.forEachIndexed { i, (pip, _) ->
+                        val idx = i + 1
+                        val pipScaled = "[pip_s$idx]"
+                        val out = "[pip_o$idx]"
+                        val pipW = align16((outW * 0.35f * pip.scale.coerceIn(0.2f, 2.5f)).toInt())
+                        val st = fmtSec(pip.timelineStartMs)
+                        val en = fmtSec(pip.timelineStartMs + pip.durationMs)
+                        val x = String.format(Locale.US, "(W*%.3f)", (0.5f + pip.posX).coerceIn(0.0f, 0.9f))
+                        val y = String.format(Locale.US, "(H*%.3f)", (0.5f + pip.posY).coerceIn(0.0f, 0.9f))
+                        val key = if (pip.chromaKeyEnabled) {
+                            ",chromakey=0x${pip.chromaKeyColorHex.removePrefix("#").ifBlank { "00FF00" }}:${pip.chromaKeySimilarity}:${pip.chromaKeySmoothness}"
+                        } else ""
+                        fc.append("[$idx:v]trim=start=${fmtSec(pip.sourceInMs)}:duration=${fmtSec(pip.durationMs)},setpts=PTS-STARTPTS+${st}/TB,scale=$pipW:-2$key$pipScaled;")
+                        fc.append("${last}${pipScaled}overlay=x=$x:y=$y:enable='between(t,$st,$en)'$out;")
+                        last = out
+                    }
+                    args += listOf("-filter_complex", fc.toString().trimEnd(';'), "-map", last)
+                    args += encoderArgs(ExportCodec.FAST_X264, settings.bitrateMbps, fps)
+                    args += listOf("-map", "0:a?", "-c:a", "copy", withPip.absolutePath)
+                    val pipRes = runTracked(args.toTypedArray())
+                    if (ReturnCode.isCancel(pipRes.returnCode) || cancelRequested.get()) return@withContext ExportState.Cancelled
+                    if (ReturnCode.isSuccess(pipRes.returnCode) && withPip.exists()) currentVideo = withPip
+                }
+            }
+
+            // Composite Adjustment / Effect Layer clips if any
+            if (project.effectLayerClips.isNotEmpty()) {
+                val fxLayers = project.effectLayerClips.sortedBy { it.startMs }
+                val layerFilters = mutableListOf<String>()
+                fxLayers.forEach { layer ->
+                    val st = fmtSec(layer.startMs)
+                    val en = fmtSec(layer.startMs + layer.durationMs)
+                    val br = (layer.brightness + layer.exposure * 0.5f + layer.filter.brightness).coerceIn(-0.5f, 0.5f)
+                    val ct = (layer.contrast * layer.filter.contrast).coerceIn(0.4f, 2.2f)
+                    val sat = (layer.saturation * layer.filter.saturation).coerceIn(0f, 2.5f)
+                    if (abs(br) > 0.01f || abs(ct - 1f) > 0.01f || abs(sat - 1f) > 0.01f) {
+                        layerFilters += String.format(Locale.US, "eq=brightness=%.3f:contrast=%.3f:saturation=%.3f:enable='between(t,%s,%s)'", br, ct, sat, st, en)
+                    }
+                    if (layer.vignette > 0.02f || layer.effect == VideoEffectPreset.VIGNETTE) {
+                        layerFilters += "vignette=PI/5:enable='between(t,$st,$en)'"
+                    }
+                    if (layer.grain > 0.02f) {
+                        val str = (layer.grain.coerceIn(0f, 1f) * 16f).toInt().coerceAtLeast(1)
+                        layerFilters += "noise=alls=$str:allf=t+u:enable='between(t,$st,$en)'"
+                    }
+                }
+                if (layerFilters.isNotEmpty()) {
+                    onProgress("Phase 2/4: Applying effect layers", 0.69f, "${fxLayers.size} adjustment layer(s)...")
+                    val withFx = File(workDir, "with_fx_layers.mp4")
+                    val fxArgs = mutableListOf("-y", "-i", currentVideo.absolutePath, "-vf", layerFilters.joinToString(","))
+                    fxArgs += encoderArgs(ExportCodec.FAST_X264, settings.bitrateMbps, fps)
+                    fxArgs += listOf("-c:a", "copy", withFx.absolutePath)
+                    val fxRes = runTracked(fxArgs.toTypedArray())
+                    if (ReturnCode.isCancel(fxRes.returnCode) || cancelRequested.get()) return@withContext ExportState.Cancelled
+                    if (ReturnCode.isSuccess(fxRes.returnCode) && withFx.exists()) currentVideo = withFx
+                }
+            }
+
+            // Overlays / PNG Cards
             val linkedOverlays = if (settings.includeOverlays) {
                 project.overlayClips.mapNotNull { ov ->
                     val file = project.assetById(ov.assetId)?.let { copyUriToCacheIfNeeded(context, it, workDir, "png") }
@@ -676,7 +957,7 @@ object FFmpegEngine {
             } else emptyList()
 
             if (linkedOverlays.isNotEmpty()) {
-                onProgress("Phase 2/4: Compositing cards", 0.72f, "${linkedOverlays.size} overlay cards...")
+                onProgress("Phase 2/4: Compositing cards", 0.74f, "${linkedOverlays.size} overlay cards...")
                 val withOverlays = File(workDir, "with_overlays.mp4")
                 val args = mutableListOf("-y", "-i", currentVideo.absolutePath)
                 linkedOverlays.forEach { (_, pngFile) -> args += listOf("-i", pngFile.absolutePath) }
@@ -687,56 +968,53 @@ object FFmpegEngine {
                     val out = "[v$idx]"
                     val st = fmtSec(ov.startMs)
                     val en = fmtSec(ov.startMs + ov.durationMs)
-                    val x = "(W*${String.format(Locale.US, "%.3f", ov.posX)})"
-                    val y = "(H*${String.format(Locale.US, "%.3f", ov.posY)})"
+                    val x = "(W*${String.format(Locale.US, "%.3f", ov.posX.coerceIn(0f, 0.95f))})"
+                    val y = "(H*${String.format(Locale.US, "%.3f", ov.posY.coerceIn(0f, 0.95f))})"
                     fc.append("${last}[${idx}:v]overlay=x=$x:y=$y:enable='between(t,$st,$en)'$out;")
                     last = out
                 }
                 args += listOf("-filter_complex", fc.toString().trimEnd(';'), "-map", last)
                 args += encoderArgs(ExportCodec.FAST_X264, settings.bitrateMbps, fps)
                 args += listOf("-map", "0:a?", "-c:a", "copy", withOverlays.absolutePath)
-                val ovRes = FFmpegKit.executeWithArguments(args.toTypedArray())
-                activeSessionId = ovRes.sessionId
-                if (ReturnCode.isCancel(ovRes.returnCode)) return@withContext ExportState.Cancelled
+                val ovRes = runTracked(args.toTypedArray())
+                if (ReturnCode.isCancel(ovRes.returnCode) || cancelRequested.get()) return@withContext ExportState.Cancelled
                 if (ReturnCode.isSuccess(ovRes.returnCode) && withOverlays.exists()) currentVideo = withOverlays
             }
 
-            // Unicode / Bangla Captions Burn-in via libass
+            // Bengali / Unicode Captions Burn-in via libass + explicit fontsdir
             if (settings.includeCaptions && project.textClips.isNotEmpty()) {
                 val assFile = buildAssFile(project, outW, outH, workDir)
                 if (assFile != null && assFile.exists()) {
-                    onProgress("Phase 3/4: Burning captions", 0.80f, "${project.textClips.size} Bangla/Unicode cues...")
+                    onProgress("Phase 3/4: Burning captions", 0.82f, "${project.textClips.size} Bangla/Unicode cues...")
                     val withSubs = File(workDir, "with_subs.mp4")
                     val fontsFolder = FontManager.ensureFontsExtracted(context)
-                    val escaped = assFile.absolutePath.replace("\\", "/").replace(":", "\\:")
-                    val escapedFonts = fontsFolder.absolutePath.replace("\\", "/").replace(":", "\\:")
-                    val subArgs = mutableListOf("-y", "-i", currentVideo.absolutePath, "-vf", "ass='$escaped':fontsdir='$escapedFonts'")
+                    val escapedAss = escapeFilterPath(assFile.absolutePath)
+                    val escapedFonts = escapeFilterPath(fontsFolder.absolutePath)
+                    val subArgs = mutableListOf("-y", "-i", currentVideo.absolutePath, "-vf", "ass='$escapedAss':fontsdir='$escapedFonts'")
                     subArgs += encoderArgs(ExportCodec.FAST_X264, settings.bitrateMbps, fps)
                     subArgs += listOf("-c:a", "copy", withSubs.absolutePath)
-                    val subRes = FFmpegKit.executeWithArguments(subArgs.toTypedArray())
-                    activeSessionId = subRes.sessionId
-                    if (ReturnCode.isCancel(subRes.returnCode)) return@withContext ExportState.Cancelled
+                    val subRes = runTracked(subArgs.toTypedArray())
+                    if (ReturnCode.isCancel(subRes.returnCode) || cancelRequested.get()) return@withContext ExportState.Cancelled
                     if (ReturnCode.isSuccess(subRes.returnCode) && withSubs.exists()) currentVideo = withSubs
                 }
             }
 
-            // GIF Export shortcut
+            // GIF Export
             if (settings.isGif) {
                 onProgress("Phase 4/4: Exporting GIF", 0.90f, "Building palette GIF...")
                 val gifFile = File(workDir, "final_output.gif")
-                val gifRes = FFmpegKit.executeWithArguments(
+                val gifRes = runTracked(
                     arrayOf(
                         "-y", "-i", currentVideo.absolutePath,
                         "-vf", "fps=12,scale=${minOf(outW, 720)}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
                         gifFile.absolutePath
                     )
                 )
-                activeSessionId = gifRes.sessionId
-                if (ReturnCode.isCancel(gifRes.returnCode)) return@withContext ExportState.Cancelled
+                if (ReturnCode.isCancel(gifRes.returnCode) || cancelRequested.get()) return@withContext ExportState.Cancelled
                 if (!ReturnCode.isSuccess(gifRes.returnCode) || !gifFile.exists()) {
                     return@withContext ExportState.Error("GIF export failed: ${gifRes.output?.takeLast(220)}")
                 }
-                val safeName = settings.outputName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "DonghuaCut_v6" }
+                val safeName = settings.outputName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "DonghuaCut_v10" }
                 val fileName = if (safeName.endsWith(".gif")) safeName else "$safeName.gif"
                 val galleryUri = saveGifToMediaStore(context, gifFile, fileName)
                 val elapsed = ((System.currentTimeMillis() - startTime) / 1000L).coerceAtLeast(1L)
@@ -744,7 +1022,7 @@ object FFmpegEngine {
                 return@withContext ExportState.Success("Pictures/DonghuaCut/$fileName", galleryUri.toString(), elapsed)
             }
 
-            // Multi-lane Audio Mixing with DSP & sidechaincompress BGM auto-ducking
+            // Multi-lane Audio Mixing with DSP + safe sidechaincompress (apad + amix=duration=first) + loudnorm
             val finalFile = File(workDir, "final_output.mp4")
             val activeAudios = if (settings.includeAudio) {
                 project.audioClips.filter { !it.muted }.mapNotNull { au ->
@@ -761,8 +1039,10 @@ object FFmpegEngine {
                 val voLabels = mutableListOf<String>()
                 val bgmLabels = mutableListOf<String>()
                 val otherLabels = mutableListOf<String>()
+                val totalDurSec = fmtSec(project.totalDurationMs)
                 if (hasAudioStream(currentVideo.absolutePath)) {
-                    otherLabels += "[0:a]"
+                    fc.append("[0:a]apad=whole_dur=$totalDurSec[base_a];")
+                    otherLabels += "[base_a]"
                 }
 
                 activeAudios.forEachIndexed { i, (au, _) ->
@@ -772,7 +1052,7 @@ object FFmpegEngine {
                     val dur = fmtSec(au.durationMs)
                     val srcIn = fmtSec(au.sourceInMs)
                     val dsp = buildAudioDspChain(au)
-                    fc.append("[$idx:a]atrim=start=$srcIn:duration=$dur,asetpts=PTS-STARTPTS,$dsp,adelay=$delay|$delay$lbl;")
+                    fc.append("[$idx:a]atrim=start=$srcIn:duration=$dur,asetpts=PTS-STARTPTS,$dsp,adelay=$delay|$delay,apad=whole_dur=$totalDurSec$lbl;")
                     when {
                         au.trackType == "vo" -> voLabels += lbl
                         au.trackType == "bgm" && (au.autoDuck || settings.autoDuckBgm) -> bgmLabels += lbl
@@ -782,20 +1062,20 @@ object FFmpegEngine {
 
                 if (voLabels.isNotEmpty() && bgmLabels.isNotEmpty()) {
                     val voMix = if (voLabels.size == 1) voLabels[0] else {
-                        fc.append("${voLabels.joinToString("")}amix=inputs=${voLabels.size}:duration=longest:dropout_transition=0[vomix];")
+                        fc.append("${voLabels.joinToString("")}amix=inputs=${voLabels.size}:duration=first:dropout_transition=0[vomix];")
                         "[vomix]"
                     }
                     val bgmMix = if (bgmLabels.size == 1) bgmLabels[0] else {
-                        fc.append("${bgmLabels.joinToString("")}amix=inputs=${bgmLabels.size}:duration=longest:dropout_transition=0[bgmmix];")
+                        fc.append("${bgmLabels.joinToString("")}amix=inputs=${bgmLabels.size}:duration=first:dropout_transition=0[bgmmix];")
                         "[bgmmix]"
                     }
                     fc.append("${voMix}asplit=2[vo_main][vo_sc];")
                     fc.append("${bgmMix}[vo_sc]sidechaincompress=threshold=0.04:ratio=6:attack=40:release=450[bgm_ducked];")
                     val finalInputs = mutableListOf("[vo_main]", "[bgm_ducked]") + otherLabels
-                    fc.append("${finalInputs.joinToString("")}amix=inputs=${finalInputs.size}:duration=longest:dropout_transition=0[aout]")
+                    fc.append("${finalInputs.joinToString("")}amix=inputs=${finalInputs.size}:duration=first:dropout_transition=0[aout]")
                 } else {
                     val allLabels = voLabels + bgmLabels + otherLabels
-                    fc.append("${allLabels.joinToString("")}amix=inputs=${allLabels.size}:duration=longest:dropout_transition=0[aout]")
+                    fc.append("${allLabels.joinToString("")}amix=inputs=${allLabels.size}:duration=first:dropout_transition=0[aout]")
                 }
 
                 val outAudioLabel = if (settings.normalizeLoudness) {
@@ -804,7 +1084,6 @@ object FFmpegEngine {
                 } else {
                     "[aout]"
                 }
-                val totalDurSec = fmtSec(project.totalDurationMs)
                 args += listOf(
                     "-filter_complex", fc.toString(),
                     "-map", "0:v", "-map", outAudioLabel,
@@ -812,28 +1091,30 @@ object FFmpegEngine {
                     "-t", totalDurSec, "-movflags", "+faststart",
                     finalFile.absolutePath
                 )
-                val auRes = FFmpegKit.executeWithArguments(args.toTypedArray())
-                activeSessionId = auRes.sessionId
-                if (ReturnCode.isCancel(auRes.returnCode)) return@withContext ExportState.Cancelled
+                val auRes = runTracked(args.toTypedArray())
+                if (ReturnCode.isCancel(auRes.returnCode) || cancelRequested.get()) return@withContext ExportState.Cancelled
                 if (!ReturnCode.isSuccess(auRes.returnCode) || !finalFile.exists()) {
+                    Log.w(TAG, "Audio DSP mix failed; falling back to video audio stream: ${auRes.output?.takeLast(200)}")
                     currentVideo.copyTo(finalFile, overwrite = true)
                 }
             } else {
                 currentVideo.copyTo(finalFile, overwrite = true)
             }
 
-            val safeName = settings.outputName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "DonghuaCut_v6_Export" }
+            val safeName = settings.outputName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "DonghuaCut_v10_Export" }
             val fileName = if (safeName.endsWith(".mp4")) safeName else "$safeName.mp4"
             val galleryUri = saveToMediaStore(context, finalFile, fileName)
             val elapsed = ((System.currentTimeMillis() - startTime) / 1000L).coerceAtLeast(1L)
             onProgress("Done!", 1.0f, "Saved to Movies/DonghuaCut/$fileName")
             ExportState.Success("Movies/DonghuaCut/$fileName", galleryUri.toString(), elapsed)
         } catch (e: Exception) {
+            Log.e(TAG, "Render error: ${e.message}", e)
             ExportState.Error(e.message ?: "Unexpected render error")
         } finally {
-            activeSessionId = null
-            workDir.deleteRecursively()
-            if (wakeLock.isHeld) wakeLock.release()
+            activeSessionId.set(-1L)
+            cancelRequested.set(false)
+            runCatching { workDir.deleteRecursively() }
+            if (wakeLock.isHeld) runCatching { wakeLock.release() }
         }
     }
 
