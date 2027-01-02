@@ -1,0 +1,6 @@
+{
+  "name": "Donghua Cut Studio",
+  "description": "Multi-track mobile video editor for donghua recaps powered by FFmpegKit 8.1 and Media3 ExoPlayer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
